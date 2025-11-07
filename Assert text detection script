@@ -1,0 +1,219 @@
+import cv2
+import numpy as np
+import easyocr
+from pyzbar.pyzbar import decode
+import re
+import time
+import json
+import csv
+import requests
+import paho.mqtt.client as mqtt
+from datetime import datetime
+
+# ---------- USER CONFIG ----------
+DEVICE_INDEX = 0
+FRAME_WIDTH = 1280
+FRAME_HEIGHT = 720
+
+# OCR / detection tuning
+OCR_CONF_THRESHOLD = 0.5
+MIN_ID_LENGTH = 3
+DEBOUNCE_SECONDS = 4.0
+CROP_ROI = None   # (x1,y1,x2,y2) or None
+
+# OUTPUT OPTIONS - toggle any you like
+ENABLE_MQTT = True
+ENABLE_HTTP = True
+ENABLE_CSV = True
+
+# MQTT config
+MQTT_BROKER = "mqtt.example.com"
+MQTT_PORT = 1883
+MQTT_TOPIC = "assets/ids"
+MQTT_CLIENT_ID = "asset-reader-01"
+MQTT_USERNAME = None    # set if broker needs auth
+MQTT_PASSWORD = None
+
+# HTTP config (POST JSON)
+HTTP_URL = "https://example.com/api/asset-id"
+HTTP_HEADERS = {"Content-Type": "application/json"}  # add Authorization if needed
+
+# CSV config
+CSV_FILE = "detected_asset_ids.csv"
+# ---------------------------------
+
+# Initialize EasyOCR
+reader = easyocr.Reader(['en'], gpu=False)
+
+# Setup MQTT client (if enabled)
+mqtt_client = None
+if ENABLE_MQTT:
+    mqtt_client = mqtt.Client(client_id=MQTT_CLIENT_ID)
+    if MQTT_USERNAME and MQTT_PASSWORD:
+        mqtt_client.username_pw_set(MQTT_USERNAME, MQTT_PASSWORD)
+    try:
+        mqtt_client.connect(MQTT_BROKER, MQTT_PORT, keepalive=60)
+        mqtt_client.loop_start()
+        print(f"✅ Connected to MQTT broker {MQTT_BROKER}:{MQTT_PORT}")
+    except Exception as e:
+        print("⚠️ MQTT connect error:", e)
+        mqtt_client = None
+
+# Ensure CSV header exists if enabling CSV
+if ENABLE_CSV:
+    try:
+        # create file with header if not exists
+        with open(CSV_FILE, 'a', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            # If file is empty, write header
+            f.seek(0)
+            if f.tell() == 0:
+                writer.writerow(["timestamp", "source", "id_text", "confidence", "type", "raw_text"])
+        print(f"✅ CSV logging enabled -> {CSV_FILE}")
+    except Exception as e:
+        print("⚠️ CSV file error:", e)
+        ENABLE_CSV = False
+
+# Camera open
+cap = cv2.VideoCapture(DEVICE_INDEX)
+cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+if not cap.isOpened():
+    raise RuntimeError("Cannot open camera. Check device index / connection.")
+
+print("✅ Camera opened. Press 'q' to quit.")
+
+# Debounce store
+last_seen = {}
+
+def clean_alnum(text: str) -> str:
+    return re.sub(r'[^A-Za-z0-9\-_]', '', text).strip()
+
+def recently_seen(id_text: str) -> bool:
+    now = time.time()
+    if id_text in last_seen and (now - last_seen[id_text]) < DEBOUNCE_SECONDS:
+        return True
+    last_seen[id_text] = now
+    return False
+
+def ts_iso():
+    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+def send_to_mqtt(id_text, confidence, source_type, raw_text):
+    if not mqtt_client:
+        return
+    payload = {
+        "timestamp": ts_iso(),
+        "id": id_text,
+        "confidence": confidence,
+        "source": source_type,   # "barcode" or "ocr"
+        "raw_text": raw_text
+    }
+    try:
+        mqtt_client.publish(MQTT_TOPIC, json.dumps(payload), qos=1)
+        # Note: you may want to check result or subscribe for acks in production
+    except Exception as e:
+        print("⚠️ MQTT publish error:", e)
+
+def send_to_http(id_text, confidence, source_type, raw_text):
+    payload = {
+        "timestamp": ts_iso(),
+        "id": id_text,
+        "confidence": confidence,
+        "source": source_type,
+        "raw_text": raw_text
+    }
+    try:
+        resp = requests.post(HTTP_URL, json=payload, headers=HTTP_HEADERS, timeout=5)
+        if resp.status_code >= 200 and resp.status_code < 300:
+            pass  # success
+        else:
+            print(f"⚠️ HTTP POST returned {resp.status_code}: {resp.text}")
+    except Exception as e:
+        print("⚠️ HTTP request error:", e)
+
+def append_csv(id_text, confidence, source_type, raw_text):
+    try:
+        with open(CSV_FILE, 'a', newline='', encoding='utf-8') as f:
+            writer = csv.writer(f)
+            writer.writerow([ts_iso(), source_type, id_text, confidence, source_type, raw_text])
+    except Exception as e:
+        print("⚠️ CSV write error:", e)
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        time.sleep(0.2)
+        continue
+
+    display = frame.copy()
+    # Crop ROI if set
+    if CROP_ROI:
+        x1, y1, x2, y2 = CROP_ROI
+        proc_img = frame[y1:y2, x1:x2]
+    else:
+        proc_img = frame
+
+    # 1) Barcode/QR
+    barcodes = decode(proc_img)
+    if barcodes:
+        for code in barcodes:
+            raw = code.data.decode('utf-8', errors='replace').strip()
+            cleaned = clean_alnum(raw) or raw
+            pts = [(p.x, p.y) for p in code.polygon]
+            if CROP_ROI:
+                pts = [(p[0] + x1, p[1] + y1) for p in pts]
+            pts_np = np.array(pts, dtype=np.int32).reshape((-1,1,2))
+            cv2.polylines(display, [pts_np], True, (0,255,0), 2)
+            cv2.putText(display, cleaned, (pts[0][0], pts[0][1]-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0,255,0), 2)
+
+            if not recently_seen(cleaned):
+                print(f"{ts_iso()}  [BARCODE] {cleaned}")
+                if ENABLE_MQTT and mqtt_client: send_to_mqtt(cleaned, None, "barcode", raw)
+                if ENABLE_HTTP: send_to_http(cleaned, None, "barcode", raw)
+                if ENABLE_CSV: append_csv(cleaned, None, "barcode", raw)
+
+    else:
+        # 2) OCR fallback
+        rgb = cv2.cvtColor(proc_img, cv2.COLOR_BGR2RGB)
+        try:
+            ocr_results = reader.readtext(rgb, detail=1, paragraph=False)
+        except Exception as e:
+            ocr_results = []
+            print("⚠️ EasyOCR error:", e)
+
+        for bbox, text, conf in ocr_results:
+            if conf < OCR_CONF_THRESHOLD:
+                continue
+            raw = text.strip()
+            cleaned = clean_alnum(raw)
+            if len(cleaned) < MIN_ID_LENGTH:
+                continue
+
+            pts = np.array(bbox).astype(int)
+            if CROP_ROI:
+                pts[:,0] += x1
+                pts[:,1] += y1
+
+            cv2.polylines(display, [pts.reshape((-1,1,2))], True, (255,0,0), 2)
+            cv2.putText(display, f"{cleaned} ({conf:.2f})", (pts[0][0], pts[0][1]-10),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255,0,0), 2)
+
+            if not recently_seen(cleaned):
+                print(f"{ts_iso()}  [OCR] {cleaned}  (conf={conf:.2f})")
+                if ENABLE_MQTT and mqtt_client: send_to_mqtt(cleaned, float(conf), "ocr", raw)
+                if ENABLE_HTTP: send_to_http(cleaned, float(conf), "ocr", raw)
+                if ENABLE_CSV: append_csv(cleaned, float(conf), "ocr", raw)
+
+    cv2.imshow("Asset ID Reader (barcode or printed) - q to quit", display)
+    if cv2.waitKey(1) & 0xFF == ord('q'):
+        break
+
+# cleanup
+cap.release()
+cv2.destroyAllWindows()
+if mqtt_client:
+    mqtt_client.loop_stop()
+    mqtt_client.disconnect()
+print("👋 Exiting.")
